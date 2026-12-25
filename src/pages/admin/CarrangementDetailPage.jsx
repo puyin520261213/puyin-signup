@@ -41,6 +41,7 @@ import SmallCarList from '../../components/carrange/SmallCarList'
 import OtherDateCarList from '../../components/carrange/OtherDateCarList'
 import CarChangeBanner from '../../components/carrange/CarChangeBanner'
 import { CarChangeAlertsContext } from '../../components/carrange/CarChangeTag'
+import { TripTimingContext } from '../../components/carrange/TripTimingTag'
 import useCarChangeAlerts from '../../components/carrange/useCarChangeAlerts'
 
 
@@ -79,6 +80,7 @@ export default function CarrangementDetailPage() {
   // dirKey：目前畫面顯示中的「日期＋方向＋時段」state key（單日活動＝原本的 'up'/'down'）
   const dirKey = keyFor(selectedDate, direction, selectedTimeSlot)
   const isOtherDateView = selectedDate === OTHER_DATE_KEY
+  const tripTimingCtx = useMemo(() => ({ event, direction }), [event, direction])
   const alertView = useMemo(
     () => ({ direction, dateKey: isOtherDateView ? null : selectedDate, timeSlot: isOtherDateView ? null : selectedTimeSlot, isOtherDate: isOtherDateView }),
     [direction, selectedDate, selectedTimeSlot, isOtherDateView]
@@ -96,6 +98,7 @@ export default function CarrangementDetailPage() {
   const [smallLateReturnByDir, setSmallLateReturnByDir] = useState({})
   const [autoArrangeWarningsByDir, setAutoArrangeWarningsByDir] = useState({})
   const [groupPreceptByDir, setGroupPreceptByDir] = useState({})
+  const [fillPreceptByDir, setFillPreceptByDir] = useState({})
 
   // ── 「其他日期」分頁：完全獨立的 state 與存讀邏輯（不進 allDateDirectionSlots 的迭代範圍）──
   const [otherDateCarsByDir, setOtherDateCarsByDir] = useState({ up: [], down: [] })
@@ -123,6 +126,7 @@ export default function CarrangementDetailPage() {
   const smallOverrides      = smallOverridesByDir[dirKey] ?? {}
   const autoArrangeWarnings = autoArrangeWarningsByDir[dirKey] ?? []
   const groupPrecept        = groupPreceptByDir[dirKey] ?? false
+  const fillPrecept         = fillPreceptByDir[dirKey] ?? false
 
   const setCars = updater => setCarsByDir(prev => {
     const next = typeof updater === 'function' ? updater(prev[dirKey] ?? []) : updater
@@ -140,6 +144,7 @@ export default function CarrangementDetailPage() {
   })
   const setAutoArrangeWarnings = v => setAutoArrangeWarningsByDir(prev => ({ ...prev, [dirKey]: v }))
   const setGroupPrecept        = v => setGroupPreceptByDir(prev => ({ ...prev, [dirKey]: v }))
+  const setFillPrecept         = v => setFillPreceptByDir(prev => ({ ...prev, [dirKey]: v }))
 
   // ── 衍生資料（含訪客；多日活動再依日期＋方向＋時段篩一次） ──
   const regMap      = useMemo(() => Object.fromEntries(regs.map(r => [r.registration_id, r])), [regs])
@@ -403,7 +408,7 @@ export default function CarrangementDetailPage() {
       Number(carCount),
       Number(seatsPerCar),
       relGroups,
-      { groupPrecept }
+      { groupPrecept, fillPrecept: groupPrecept && fillPrecept }
     )
     setCars(newCars)
     setAutoArrangeWarnings(warnings)
@@ -817,6 +822,7 @@ export default function CarrangementDetailPage() {
     exportCarrangement({
       event, regs, regMap, allMonks, choreLocations,
       dateKeysAll, carsByDir, orphanByDir, smallOverridesByDir, otherDateCarsByDir,
+      smallPreDepartByDir, smallLateReturnByDir,
     })
   }
 
@@ -829,6 +835,7 @@ export default function CarrangementDetailPage() {
   return (
     <AdminLayout>
       <CarChangeAlertsContext.Provider value={carChangeAlerts}>
+      <TripTimingContext.Provider value={tripTimingCtx}>
       <div className="space-y-6 pb-24">
 
         {/* 頁首 */}
@@ -932,6 +939,7 @@ export default function CarrangementDetailPage() {
           direction={direction} cars={cars} carCount={carCount} setCarCount={setCarCount}
           seatsPerCar={seatsPerCar} setSeatsPerCar={setSeatsPerCar}
           groupPrecept={groupPrecept} setGroupPrecept={setGroupPrecept}
+          fillPrecept={fillPrecept} setFillPrecept={setFillPrecept}
           handleAutoArrange={handleAutoArrange} handleCopyToOtherDir={handleCopyToOtherDir} setCars={setCars}
           regMap={regMap} guestInfoMap={guestInfoMap} guestsNeedFollowup={guestsNeedFollowup}
           autoArrangeWarnings={autoArrangeWarnings} setAutoArrangeWarnings={setAutoArrangeWarnings}
@@ -954,7 +962,7 @@ export default function CarrangementDetailPage() {
             smallPreDeparts={smallPreDepartByDir[dirKey] ?? {}} smallLateReturns={smallLateReturnByDir[dirKey] ?? {}}
             toggleSmallPreDepart={toggleSmallPreDepart} toggleSmallLateReturn={toggleSmallLateReturn}
             handleSelectMainDriver={handleSelectMainDriver} driverPickerBusy={driverPickerBusy}
-            smallOverrides={smallOverrides} onMoveBackToLarge={moveBackToLarge}
+            smallOverrides={smallOverrides} onMoveBackToLarge={moveBackToLarge} event={event}
             dates={dates} onMoveToBucket={handleMoveToBucket} bucketInfoByReg={bucketInfoByReg}
           />
         )}
@@ -1130,6 +1138,7 @@ export default function CarrangementDetailPage() {
         )}
 
       </div>
+      </TripTimingContext.Provider>
       </CarChangeAlertsContext.Provider>
 
       {notifyOpen && (
