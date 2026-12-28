@@ -1,14 +1,27 @@
 // 職責單一：排車頁「匯出分車名單」Excel 產生邏輯（從 CarrangementDetailPage.jsx 搬出）
 // 支援多日回山排車：dateKeysAll 有多個日期時，每個日期各自的大車/小車/其他交通 sheet
 // 名稱加上日期前綴；單日活動 dateKeysAll = [null]，行為與搬出前完全相同。
-import * as XLSX from '@e965/xlsx'
+import { printSheet, groupedPrintSheet } from './styledXlsx/table'
+import { downloadXlsx } from './styledXlsx/writer'
+import { formatPhone, formatDateRange, nameInTwoLines, safeFileName } from './styledXlsx/format'
 import { getName, getClasses, getGuestNote, fieldKeysFor, isLargeCar, isSmallCar, computeSmallGroups, keyFor } from './carrangeHelpers'
 import { getPreceptFlags, volunteerGroupText } from './registrationHelpers'
 import { formatDateWithWeekday, isInSlot } from './attendDateHelpers'
 import { regTiming, carTiming } from './tripTiming'
+import { withoutRideNote } from './carNoteText'
 
-// Excel sheet 名稱受限：≤31 字、不能含 : \ / ? * [ ]
-const safeSheetName = name => String(name).replace(/[:\\/?*[\]]/g, '').slice(0, 31)
+// 各欄寬度（A4 橫式、14 級）。班級、組別列印時不需要，欄位保留但隱藏，要看時在 Excel 取消隱藏即可。
+const COLUMN = {
+  序號: { width: 7 }, 車次: { width: 11 }, 車號: { width: 16 }, 說明: { width: 16, left: true },
+  姓名: { width: 24, left: true }, 班級: { width: 17, left: true, hidden: true }, 組別: { width: 11, hidden: true },
+  身份別: { width: 11 }, 電話: { width: 19 }, 去程: { width: 7 }, 回程: { width: 7 },
+  去程方式: { width: 24 }, 回程方式: { width: 24 }, 寮號: { width: 21 }, 備註: { width: 35, left: true },
+  上午坡務位置: { width: 20, left: true }, 下午坡務位置: { width: 20, left: true },
+}
+// 依車分區的分頁：車次要放大字和人數，備註讓一點寬度給它
+const GROUPED = { 車次: { width: 15 }, 備註: { width: 28 } }
+const toColumns = (headers, grouped) =>
+  headers.map(header => ({ header, width: 14, ...COLUMN[header], ...(grouped && GROUPED[header]) }))
 
 const classRank = name => {
   if (!name) return [9, 9]
@@ -78,10 +91,25 @@ const guestsOfHost = (host, pool) => {
   })
 }
 
-export function exportCarrangement({ event, regs, regMap, allMonks, choreLocations, dateKeysAll, carsByDir, orphanByDir, smallOverridesByDir, otherDateCarsByDir = {}, smallPreDepartByDir = {}, smallLateReturnByDir = {} }) {
-  const clsOf = r => getClasses(r).map(c => c.class_name).join('/')
-  const grpOf = r => getClasses(r).map(c => c.group_name).filter(Boolean).join('/')
+/** 組出全部工作表；沒有車輛時回空陣列 */
+export function buildCarrangementSheets({ event, regs, regMap, allMonks, choreLocations, dateKeysAll, carsByDir, orphanByDir, smallOverridesByDir, otherDateCarsByDir = {}, smallPreDepartByDir = {}, smallLateReturnByDir = {}, headLeaderRegId = '' }) {
+  const clsOf = r => getClasses(r).map(c => c.class_name).filter(Boolean).join('\n')
+  const grpOf = r => getClasses(r).map(c => c.group_name).filter(Boolean).join('\n')
   const idOf  = r => r.answers?.identity ?? (r.student_id ? '' : '訪客')
+
+  const phoneOf = r => formatPhone(r.student_id ? r.students?.phone : r.answers?.guest_phone)
+  const eventName = event?.name ?? '活動'
+  const eventDate = formatDateRange(event?.date_start, event?.date_end)
+  // group：不同車之間要分區時給的合併設定（見 groupedPrintSheet）
+  const makeSheet = (label, dateText, headers, data, extra = '', group = null) => (group ? groupedPrintSheet : printSheet)({
+    ...group,
+    name: label, title: `${eventName}　分車名單`,
+    subtitle: [label, dateText && `日期：${dateText}`, extra].filter(Boolean).join('　　'),
+    columns: toColumns(headers, !!group), data,
+  })
+
+  const regNames = new Set(regs.map(r => r.students?.name ?? r.answers?.guest_name).filter(Boolean))
+  const isHeadLeader = r => !!headLeaderRegId && r.registration_id === headLeaderRegId
 
   const showChoreCols = !!event?.is_chore_event
   const choreColHeaders = showChoreCols ? ['上午坡務位置', '下午坡務位置'] : []
@@ -90,7 +118,7 @@ export function exportCarrangement({ event, regs, regMap, allMonks, choreLocatio
     ? [fmtChore(choreLocations[regId]?.['上午']), fmtChore(choreLocations[regId]?.['下午'])]
     : []
 
-  function buildLargeCarSheet(carName, upCar, downCar) {
+  function buildLargeCarSheet(label, dateText, carName, upCar, downCar) {
     const upMembers   = new Set(upCar?.members ?? [])
     const downMembers = new Set(downCar?.members ?? [])
     const upLeaders   = new Set(upCar?.leaders ?? [])
@@ -106,7 +134,9 @@ export function exportCarrangement({ event, regs, regMap, allMonks, choreLocatio
       ...(upCar?.leaders ?? []),
       ...(downCar?.leaders ?? []).filter(id => !(upCar?.leaders ?? []).includes(id)),
     ]
+    // 總領隊排在這台車所有領隊的最前面
     const leaderRegs    = leaderOrder.map(id => regMap[id]).filter(Boolean)
+      .sort((a, b) => Number(isHeadLeader(b)) - Number(isHeadLeader(a)))
     const otherStudents = allRegs.filter(r => r.student_id && !leaderAny.has(r.registration_id))
     const guestPool     = allRegs.filter(r => !r.student_id && !leaderAny.has(r.registration_id))
 
@@ -141,23 +171,25 @@ export function exportCarrangement({ event, regs, regMap, allMonks, choreLocatio
       const isLeader = leaderAny.has(r.registration_id)
       const up   = upMembers.has(r.registration_id)   ? 'V' : ''
       const down = downMembers.has(r.registration_id) ? 'V' : ''
-      const origNote = getGuestNote(r)
+      const origNote = withoutRideNote(getGuestNote(r), regNames)
       const pTxt = preceptText(r)
       const parts = []
       if (pTxt) parts.push(pTxt)
-      if (isLeader) parts.push('領隊')
+      if (isHeadLeader(r)) parts.push('總領隊')
+      else if (isLeader) parts.push('領隊')
       if (up)   parts.push(bracket(regTiming(r, 'up', event)?.label))
       if (down) parts.push(bracket(regTiming(r, 'down', event)?.label))
       if (idOf(r) === '義工') parts.push(volunteerGroupText(r.answers))
       if (origNote) parts.push(origNote)
-      const phone = r.student_id ? '' : (r.answers?.guest_phone ?? '')
-      data.push([seq++, carName, getName(r), clsOf(r), grpOf(r), idOf(r), phone, up, down, r.dormitory_room ?? '', parts.filter(Boolean).join('/'), ...choreColsFor(r.registration_id)])
+      const phone = phoneOf(r)
+      data.push([seq++, carName, nameInTwoLines(getName(r)), clsOf(r), grpOf(r), idOf(r), phone, up, down, r.dormitory_room ?? '', parts.filter(Boolean).join('/'), ...choreColsFor(r.registration_id)])
     }
 
-    return XLSX.utils.aoa_to_sheet([headers, ...data])
+    const count = i => data.filter(d => d[i] === 'V').length
+    return makeSheet(label, dateText, headers, data, `去程 ${count(7)} 人　回程 ${count(8)} 人`)
   }
 
-  function buildSmallCarSheet(dateKey) {
+  function buildSmallCarSheet(label, dateText, dateKey) {
     const upKey = keyFor(dateKey, 'up'), downKey = keyFor(dateKey, 'down')
     const upSmallRegs   = regs.filter(r => isSmallCar(r.answers, 'up')   && isInSlot(r.answers, dateKey, 'up'))
     const downSmallRegs = regs.filter(r => isSmallCar(r.answers, 'down') && isInSlot(r.answers, dateKey, 'down'))
@@ -217,17 +249,18 @@ export function exportCarrangement({ event, regs, regMap, allMonks, choreLocatio
         const isDriver = r.registration_id === driverKey
         const up_   = upMemberIds.has(r.registration_id)   ? 'V' : ''
         const down_ = downMemberIds.has(r.registration_id) ? 'V' : ''
-        const origNote = getGuestNote(r)
+        const origNote = withoutRideNote(getGuestNote(r), regNames)
         const pTxt = preceptText(r)
         const parts = []
         if (pTxt) parts.push(pTxt)
+        if (isHeadLeader(r)) parts.push('總領隊')
         if (isDriver) parts.push('司機')
         if (up_)   parts.push(bracket(timingNote(r, 'up', upTiming)))
         if (down_) parts.push(bracket(timingNote(r, 'down', downTiming)))
         if (idOf(r) === '義工') parts.push(volunteerGroupText(r.answers))
         if (origNote) parts.push(origNote)
-        const phone = r.student_id ? '' : (r.answers?.guest_phone ?? '')
-        data.push([seq++, carName, plate || '', getName(r), clsOf(r), grpOf(r), idOf(r), phone, up_, down_, r.dormitory_room ?? '', parts.filter(Boolean).join('/'), ...choreColsFor(r.registration_id)])
+        const phone = phoneOf(r)
+        data.push([seq++, carName, plate || '', nameInTwoLines(getName(r)), clsOf(r), grpOf(r), idOf(r), phone, up_, down_, r.dormitory_room ?? '', parts.filter(Boolean).join('/'), ...choreColsFor(r.registration_id)])
       }
     }
 
@@ -242,23 +275,25 @@ export function exportCarrangement({ event, regs, regMap, allMonks, choreLocatio
       if (!r) continue
       const upV   = upUnassigned.some(o => o.registration_id === id)   ? 'V' : ''
       const downV = downUnassigned.some(o => o.registration_id === id) ? 'V' : ''
-      const origNote   = getGuestNote(r)
+      const origNote   = getGuestNote(r) // 還沒排進車的人，想跟誰同車仍要看得到
       const pTxt = preceptText(r)
       const carpoolUp   = r.answers?.[fieldKeysFor('up').carpool]   ?? ''
       const carpoolDown = r.answers?.[fieldKeysFor('down').carpool] ?? ''
       const carpool = carpoolUp || carpoolDown
       const parts = []
       if (pTxt) parts.push(pTxt)
+      if (isHeadLeader(r)) parts.push('總領隊')
       if (carpool) parts.push(`→ ${carpool}`)
       if (upV)   parts.push(bracket(regTiming(r, 'up', event)?.label))
       if (downV) parts.push(bracket(regTiming(r, 'down', event)?.label))
       if (idOf(r) === '義工') parts.push(volunteerGroupText(r.answers))
       if (origNote) parts.push(origNote)
-      const phone = r.student_id ? '' : (r.answers?.guest_phone ?? '')
-      data.push([seq++, '小車（未指定）', '', getName(r), clsOf(r), grpOf(r), idOf(r), phone, upV, downV, r.dormitory_room ?? '', parts.filter(Boolean).join('/'), ...choreColsFor(r.registration_id)])
+      const phone = phoneOf(r)
+      data.push([seq++, '小車（未指定）', '', nameInTwoLines(getName(r)), clsOf(r), grpOf(r), idOf(r), phone, upV, downV, r.dormitory_room ?? '', parts.filter(Boolean).join('/'), ...choreColsFor(r.registration_id)])
     }
 
-    return data.length > 0 ? XLSX.utils.aoa_to_sheet([headers, ...data]) : null
+    // 車次、車號合併放大，方便現場找車
+    return data.length > 0 ? makeSheet(label, dateText, headers, data, '', { groupCols: [1, 2] }) : null
   }
 
   function buildOtherTransportSheet() {
@@ -276,18 +311,19 @@ export function exportCarrangement({ event, regs, regMap, allMonks, choreLocatio
     const data = []
     let seq = 1
     for (const r of sortedRegs) {
-      const origNote = getGuestNote(r)
+      const origNote = withoutRideNote(getGuestNote(r), regNames)
       const pTxt = preceptText(r)
       const parts = []
       if (pTxt) parts.push(pTxt)
+      if (isHeadLeader(r)) parts.push('總領隊')
       if (idOf(r) === '義工') parts.push(volunteerGroupText(r.answers))
       if (origNote) parts.push(origNote)
-      const phone = r.student_id ? '' : (r.answers?.guest_phone ?? '')
+      const phone = phoneOf(r)
       const upT   = r.answers?.[transportUpKey]   ?? ''
       const downT = r.answers?.[transportDownKey] ?? ''
-      data.push([seq++, getName(r), clsOf(r), grpOf(r), idOf(r), phone, upT, downT, r.dormitory_room ?? '', parts.filter(Boolean).join('/'), ...choreColsFor(r.registration_id)])
+      data.push([seq++, nameInTwoLines(getName(r)), clsOf(r), grpOf(r), idOf(r), phone, upT, downT, r.dormitory_room ?? '', parts.filter(Boolean).join('/'), ...choreColsFor(r.registration_id)])
     }
-    return XLSX.utils.aoa_to_sheet([headers, ...data])
+    return makeSheet('其他交通', eventDate, headers, data)
   }
 
   // 「其他日期」分頁：提前掛單回山／延後回家的少數人，另外用獨立分組區塊呈現，不跟正常日期資料混在一起
@@ -300,26 +336,28 @@ export function exportCarrangement({ event, regs, regMap, allMonks, choreLocatio
       for (const regId of car.members) {
         const r = regMap[regId]
         if (!r) continue
-        const origNote = getGuestNote(r)
+        const origNote = withoutRideNote(getGuestNote(r), regNames)
         const pTxt = preceptText(r)
         const parts = []
         if (pTxt) parts.push(pTxt)
+        if (isHeadLeader(r)) parts.push('總領隊')
         if (idOf(r) === '義工') parts.push(volunteerGroupText(r.answers))
         if (origNote) parts.push(origNote)
-        const phone = r.student_id ? '' : (r.answers?.guest_phone ?? '')
-        data.push([seq++, car.car_name, car.note ?? '', getName(r), clsOf(r), grpOf(r), idOf(r), phone, r.dormitory_room ?? '', parts.filter(Boolean).join('/'), ...choreColsFor(r.registration_id)])
+        const phone = phoneOf(r)
+        data.push([seq++, car.car_name, car.note ?? '', nameInTwoLines(getName(r)), clsOf(r), grpOf(r), idOf(r), phone, r.dormitory_room ?? '', parts.filter(Boolean).join('/'), ...choreColsFor(r.registration_id)])
       }
     }
-    return data.length > 0 ? XLSX.utils.aoa_to_sheet([headers, ...data]) : null
+    return data.length > 0 ? makeSheet(`其他日期・${direction === 'up' ? '去程' : '回程'}`, '', headers, data, '', { groupCols: [1, 2], bigCols: [1] }) : null
   }
 
-  const wb = XLSX.utils.book_new()
+  const sheets = []
 
   for (const dateKey of dateKeysAll) {
     const upKey = keyFor(dateKey, 'up'), downKey = keyFor(dateKey, 'down')
     const upCars   = carsByDir[upKey]   ?? []
     const downCars = carsByDir[downKey] ?? []
     const datePrefix = dateKey ? `${formatDateWithWeekday(dateKey)} ` : ''
+    const dateText = dateKey ? formatDateRange(dateKey) : eventDate
 
     const orderedNames = []
     const seenNames = new Set()
@@ -329,28 +367,29 @@ export function exportCarrangement({ event, regs, regMap, allMonks, choreLocatio
     for (const carName of orderedNames) {
       const upCar   = upCars.find(c   => c.car_name === carName)
       const downCar = downCars.find(c => c.car_name === carName)
-      const ws = buildLargeCarSheet(carName, upCar, downCar)
-      if (ws) XLSX.utils.book_append_sheet(wb, ws, safeSheetName(`${datePrefix}${carName}`))
+      sheets.push(buildLargeCarSheet(`${datePrefix}${carName}`, dateText, carName, upCar, downCar))
     }
 
-    const smallWs = buildSmallCarSheet(dateKey)
-    if (smallWs) XLSX.utils.book_append_sheet(wb, smallWs, safeSheetName(`${datePrefix}小車`))
+    sheets.push(buildSmallCarSheet(`${datePrefix}小車`, dateText, dateKey))
   }
 
   // 「其他日期」分頁（獨立於上方逐日 sheet 之外的分組區塊）
   for (const dir of ['up', 'down']) {
-    const otherDateWs = buildOtherDateSheet(dir, otherDateCarsByDir[dir] ?? [])
-    if (otherDateWs) XLSX.utils.book_append_sheet(wb, otherDateWs, safeSheetName(`其他日期・${dir === 'up' ? '去程' : '回程'}`))
+    sheets.push(buildOtherDateSheet(dir, otherDateCarsByDir[dir] ?? []))
   }
 
   // 其他交通不分日期（依報名答案判斷，跟原本單日行為一致）
-  const otherWs = buildOtherTransportSheet()
-  if (otherWs) XLSX.utils.book_append_sheet(wb, otherWs, '其他交通')
+  sheets.push(buildOtherTransportSheet())
 
-  if (wb.SheetNames.length === 0) {
+  return sheets.filter(Boolean)
+}
+
+export function exportCarrangement(input) {
+  const sheets = buildCarrangementSheets(input)
+  if (sheets.length === 0) {
     alert('沒有任何車輛可匯出')
     return
   }
 
-  XLSX.writeFile(wb, `${event?.name ?? '活動'}_分車名單.xlsx`)
+  downloadXlsx(sheets, safeFileName(`${input.event?.name ?? '活動'}_分車名單`) + '.xlsx')
 }
