@@ -6,9 +6,11 @@ import { setApprovalStatus } from '../approvalApi'
 import { normalizeHeader } from '../ctis/ctisHeader'
 import { withDefaultTimeSettings } from '../ctis/ctisTimes'
 import { refreshColumnRules } from '../ctis/ctisNoteRule'
-import { CTIS_ID_HEADER } from '../../config/ctisRules'
+import { normMinutes } from '../ctis/ctisTravel'
+import { CTIS_ID_HEADER, TRAVEL_DEFAULT_KEY } from '../../config/ctisRules'
 
 const BATCH = 200
+const NAME_BATCH = 50 // 中文姓名放進網址會變長，一次少查一點
 
 function friendly(error, msg) {
   if (error) console.error('[ctis]', error)
@@ -60,11 +62,27 @@ export async function saveCtisSettings(eventId, { template_name, columns, time_s
   return { success: true, error: null }
 }
 
-/** 讀全部欄位對應記憶 */
+/** 讀全部欄位對應記憶；travelDefault＝精舍預設車程（分鐘，沒存過回 null） */
 export async function getCtisMemory() {
   const { data, error } = await supabase.from('ctis_column_memory').select('norm_header, mapping, updated_at')
-  if (error) return { memory: [], error: friendly(error, '讀取欄位對應記憶失敗。') }
-  return { memory: data || [], error: null }
+  if (error) return { memory: [], travelDefault: null, error: friendly(error, '讀取欄位對應記憶失敗。') }
+  const rows = data || []
+  return {
+    memory: rows.filter(r => r.norm_header !== TRAVEL_DEFAULT_KEY),
+    travelDefault: normMinutes(rows.find(r => r.norm_header === TRAVEL_DEFAULT_KEY)?.mapping?.travel_minutes),
+    error: null,
+  }
+}
+
+/** 存精舍預設車程（全系統一份，所有活動共用） */
+export async function saveTravelDefault(minutes) {
+  const n = normMinutes(minutes)
+  if (n === null) return { success: false, error: '請先填車程。' }
+  const { error } = await supabase.from('ctis_column_memory').upsert(
+    { norm_header: TRAVEL_DEFAULT_KEY, mapping: { travel_minutes: n }, updated_at: new Date().toISOString() },
+    { onConflict: 'norm_header' })
+  if (error) return { success: false, error: friendly(error, '儲存精舍預設車程失敗，請再試一次。') }
+  return { success: true, error: null }
 }
 
 /** 讀本活動所有報名的手改格子 */
@@ -144,6 +162,29 @@ export async function getCtisExportData(eventId) {
   }
 }
 
+/** 匯出取消名單需要的資料：本活動的取消紀錄、目前的報名（排除已重新報名的人）、取消者與代報者的學員資料 */
+export async function getCtisCancelData(eventId) {
+  const [chgRes, expRes] = await Promise.all([
+    supabase.from('registration_changes')
+      .select('registration_id, student_id, host_student_id, student_name, change_type, old_answers, changed_at')
+      .eq('event_id', eventId).eq('change_type', 'cancelled').order('changed_at', { ascending: false }),
+    getCtisExportData(eventId),
+  ])
+  if (chgRes.error) return { data: null, error: friendly(chgRes.error, '讀取取消紀錄失敗，請關閉視窗再試一次。') }
+  if (expRes.error) return { data: null, error: expRes.error }
+
+  const changes = chgRes.data || []
+  const ids = [...new Set(changes.flatMap(c => [c.student_id, c.host_student_id]).filter(Boolean))]
+  const students = []
+  for (const batch of chunk(ids, BATCH)) {
+    const { data, error } = await supabase.from('students').select('student_id, name, ctis_student_id').in('student_id', batch)
+    if (error) return { data: null, error: friendly(error, '讀取取消者的學員資料失敗，請關閉視窗再試一次。') }
+    students.push(...(data || []))
+  }
+  const { registrations, overrides, hostStudents } = expRes.data
+  return { data: { changes, registrations, overrides, hostStudents, students }, error: null }
+}
+
 /**
  * 親友填 CTIS 學編：學編不存在 → 新增學員（不用 importStudents 的 upsert，避免覆蓋）；
  * 已存在 → 不新增。最後在這筆報名寫一格手改（學員編號）。報名本身維持親友身分不動。
@@ -181,6 +222,34 @@ export async function assignCtisIdToGuest(registrationId, { ctisId, name, phone,
   const ov = await saveCtisOverride(registrationId, CTIS_ID_HEADER, id)
   if (!ov.success) return { success: false, created, error: ov.error }
   return { success: true, created, error: null }
+}
+
+/** 訪客按「就是他」：學員已經在系統裡，只在這筆報名記下學編，不新增也不修改學員 */
+export async function setGuestCtisId(registrationId, ctisId) {
+  const id = String(ctisId ?? '').trim()
+  if (!id) return { success: false, error: '請填入 CTIS 學編。' }
+  return saveCtisOverride(registrationId, CTIS_ID_HEADER, id)
+}
+
+/** 學員管理裡同名的人（含非在籍），給需手動報名清單提示「可能是誰」；host_name＝當初代報者的姓名 */
+export async function getSameNameStudents(names) {
+  const students = []
+  for (const batch of chunk([...new Set(names || [])], NAME_BATCH)) {
+    const { data, error } = await supabase.from('students')
+      .select('student_id, name, phone, active, ctis_student_id, origin_host_student_id, student_classes(class_name)')
+      .in('name', batch)
+    if (error) return { students: [], error: friendly(error, '讀取同名學員失敗。') }
+    students.push(...(data || []))
+  }
+  // 代報者姓名只是輔助說明，讀不到就不顯示，不擋候選
+  const hostNames = new Map()
+  const hostIds = [...new Set(students.map(s => s.origin_host_student_id).filter(Boolean))]
+  for (const batch of chunk(hostIds, BATCH)) {
+    const { data, error } = await supabase.from('students').select('student_id, name').in('student_id', batch)
+    if (error) friendly(error, '')
+    for (const h of data || []) hostNames.set(h.student_id, h.name)
+  }
+  return { students: students.map(s => ({ ...s, host_name: hostNames.get(s.origin_host_student_id) || '' })), error: null }
 }
 
 /** A 開頭學員存 CTIS 學編（空白＝清除） */
